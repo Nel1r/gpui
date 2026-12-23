@@ -524,6 +524,52 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
 }
 
 #[test]
+fn queued_clicks_outside_the_double_click_interval_stay_single() -> anyhow::Result<()> {
+    let counts = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let clicks = &inner.state.click_state;
+        clicks
+            .double_click_interval
+            .set(std::time::Duration::from_millis(100));
+        let post = || {
+            // SAFETY: Both messages target the hidden window owned by this thread.
+            unsafe {
+                PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), LPARAM(0)).unwrap();
+                PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), LPARAM(0)).unwrap();
+            }
+        };
+        post();
+        // Win32 timestamps the messages when posted, independently of GPUI's clock.
+        std::thread::sleep(std::time::Duration::from_millis(140));
+        post();
+        let mut counts = Vec::new();
+        let mut msg = MSG::default();
+        for _ in 0..4 {
+            // SAFETY: Only dispatch the mouse messages posted to our own test window.
+            unsafe {
+                assert!(
+                    PeekMessageW(
+                        &mut msg,
+                        Some(hwnd),
+                        WM_LBUTTONDOWN,
+                        WM_LBUTTONUP,
+                        PM_REMOVE
+                    )
+                    .as_bool()
+                );
+                DispatchMessageW(&msg);
+            }
+            if msg.message == WM_LBUTTONDOWN {
+                counts.push((msg.time, clicks.count(MouseButton::Left).get()));
+            }
+        }
+        counts
+    })?;
+    assert!(matches!(counts.as_slice(), [(_, 1), (_, 1)]), "{counts:?}");
+    Ok(())
+}
+
+#[test]
 fn page_scroll_uses_the_logical_window_height() -> anyhow::Result<()> {
     let (events, height) = with_custom_title_bar(|window, hwnd, _, platform| {
         let inner = platform.window_for_test(hwnd).unwrap();

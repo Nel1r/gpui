@@ -2050,6 +2050,7 @@ impl CaptionButtonPress {
 struct ClickState {
     button: Cell<MouseButton>,
     last_click: Cell<Instant>,
+    last_message_time: Cell<u32>,
     last_position: Cell<Point<DevicePixels>>,
     double_click_spatial_tolerance_width: Cell<i32>,
     double_click_spatial_tolerance_height: Cell<i32>,
@@ -2066,6 +2067,7 @@ impl ClickState {
         ClickState {
             button: Cell::new(MouseButton::Left),
             last_click: Cell::new(Instant::now()),
+            last_message_time: Cell::new(0),
             last_position: Cell::new(Point::default()),
             double_click_spatial_tolerance_width: Cell::new(double_click_spatial_tolerance_width),
             double_click_spatial_tolerance_height: Cell::new(double_click_spatial_tolerance_height),
@@ -2087,7 +2089,15 @@ impl ClickState {
 
     fn update(&self, button: MouseButton, new_position: Point<DevicePixels>) -> usize {
         let count = self.count(button);
-        if self.button.get() == button && self.is_double_click(new_position) {
+        // A busy UI thread can dispatch two distant clicks back to back. Also
+        // keep the elapsed-time check for sent messages that share a queue timestamp.
+        // SAFETY: GetMessageTime only reads the calling thread's message time.
+        let time = unsafe { GetMessageTime() } as u32;
+        let elapsed_ms = time.wrapping_sub(self.last_message_time.replace(time));
+        if self.button.get() == button
+            && Duration::from_millis(u64::from(elapsed_ms)) < self.double_click_interval.get()
+            && self.is_double_click(new_position)
+        {
             count.update(|it| it + 1);
         } else {
             count.set(1);
