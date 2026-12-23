@@ -57,7 +57,8 @@ fn current_mouse_button() -> Option<MouseButton> {
     .find_map(|(key, button)| is_virtual_key_pressed(key).then_some(button))
 }
 
-fn wheel_modifiers(wparam: WPARAM) -> Modifiers {
+// Forwarded mouse messages can carry a different key state from this thread's queue.
+fn client_mouse_modifiers(wparam: WPARAM) -> Modifiers {
     let keys = MODIFIERKEYS_FLAGS(u32::from(wparam.loword()));
     Modifiers {
         shift: keys.contains(MK_SHIFT),
@@ -157,11 +158,17 @@ impl WindowsWindowInner {
                     this.handle_nc_mouse_up_msg(handle, button, wparam, lparam)
                 })
             }
-            WM_LBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Left, lparam),
-            WM_RBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Right, lparam),
-            WM_MBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Middle, lparam),
+            WM_LBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Left, wparam, lparam),
+            WM_RBUTTONDOWN => {
+                self.handle_mouse_down_msg(handle, MouseButton::Right, wparam, lparam)
+            }
+            WM_MBUTTONDOWN => {
+                self.handle_mouse_down_msg(handle, MouseButton::Middle, wparam, lparam)
+            }
             WM_XBUTTONDOWN => {
-                self.handle_xbutton_msg(handle, wparam, lparam, Self::handle_mouse_down_msg)
+                self.handle_xbutton_msg(handle, wparam, lparam, |this, handle, button, lparam| {
+                    this.handle_mouse_down_msg(handle, button, wparam, lparam)
+                })
             }
             WM_LBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Left, wparam, lparam),
             WM_RBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Right, wparam, lparam),
@@ -402,7 +409,7 @@ impl WindowsWindowInner {
         let input = PlatformInput::MouseMove(MouseMoveEvent {
             position: new_position,
             pressed_button,
-            modifiers: current_modifiers(),
+            modifiers: client_mouse_modifiers(wparam),
         });
         let handled = !func(input).propagate;
         self.state.callbacks.input.set(Some(func));
@@ -562,6 +569,7 @@ impl WindowsWindowInner {
         &self,
         handle: HWND,
         button: MouseButton,
+        wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
         self.state.pending_caption_cancel.set(None);
@@ -584,7 +592,7 @@ impl WindowsWindowInner {
         let input = PlatformInput::MouseDown(MouseDownEvent {
             button,
             position: logical_point(x as f32, y as f32, scale_factor),
-            modifiers: current_modifiers(),
+            modifiers: client_mouse_modifiers(wparam),
             click_count,
             first_mouse: false,
         });
@@ -618,7 +626,13 @@ impl WindowsWindowInner {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
         };
-        self.mouse_up(handle, button, position, None)
+        self.mouse_up(
+            handle,
+            button,
+            position,
+            None,
+            client_mouse_modifiers(wparam),
+        )
     }
 
     /// Ends a mouse press, completing a held caption button when the release
@@ -632,6 +646,7 @@ impl WindowsWindowInner {
         button: MouseButton,
         position: POINT,
         nc_hit: Option<u32>,
+        modifiers: Modifiers,
     ) -> Option<isize> {
         let press = if button == MouseButton::Left {
             self.state.pending_caption_cancel.set(None);
@@ -645,7 +660,7 @@ impl WindowsWindowInner {
             position.y as f32,
             self.state.scale_factor.get(),
         );
-        let result = self.dispatch_mouse_up(button, logical_position);
+        let result = self.dispatch_mouse_up(button, logical_position, modifiers);
         if !press.is_held() {
             return if result.is_some_and(|result| !result.propagate) {
                 Some(0)
@@ -686,12 +701,13 @@ impl WindowsWindowInner {
         &self,
         button: MouseButton,
         position: Point<Pixels>,
+        modifiers: Modifiers,
     ) -> Option<DispatchEventResult> {
         let mut func = self.state.callbacks.input.take()?;
         let result = func(PlatformInput::MouseUp(MouseUpEvent {
             button,
             position,
-            modifiers: current_modifiers(),
+            modifiers,
             click_count: self.state.click_state.count(button).get(),
         }));
         self.state.callbacks.input.set(Some(func));
@@ -721,7 +737,7 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        let modifiers = wheel_modifiers(wparam);
+        let modifiers = client_mouse_modifiers(wparam);
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
@@ -788,7 +804,7 @@ impl WindowsWindowInner {
                 x: wheel_distance,
                 y: 0.0,
             }),
-            modifiers: wheel_modifiers(wparam),
+            modifiers: client_mouse_modifiers(wparam),
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,
         });
@@ -1416,7 +1432,11 @@ impl WindowsWindowInner {
                 return;
             };
             // An off-window release can still click a captured hitbox (gpui#615).
-            window.dispatch_mouse_up(MouseButton::Left, point(px(-1.), px(-1.)));
+            window.dispatch_mouse_up(
+                MouseButton::Left,
+                point(px(-1.), px(-1.)),
+                current_modifiers(),
+            );
             window.handle_mouse_leave_msg(handle, None);
         });
         self.state.pending_caption_cancel.set(Some(cancel));
@@ -1521,14 +1541,20 @@ impl WindowsWindowInner {
                 self.state.scale_factor.get(),
             );
             if self
-                .dispatch_mouse_up(button, position)
+                .dispatch_mouse_up(button, position, current_modifiers())
                 .is_none_or(|result| result.propagate && !result.default_prevented)
             {
                 self.request_window_menu(lparam);
             }
             return Some(0);
         }
-        self.mouse_up(handle, button, position, Some(wparam.0 as u32))
+        self.mouse_up(
+            handle,
+            button,
+            position,
+            Some(wparam.0 as u32),
+            current_modifiers(),
+        )
     }
 
     fn handle_set_cursor(&self, lparam: LPARAM) -> Option<isize> {

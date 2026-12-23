@@ -319,6 +319,57 @@ fn title_bar_tab_drag_holds_the_capture_until_release() -> anyhow::Result<()> {
 }
 
 #[test]
+fn client_mouse_events_use_message_modifiers() -> anyhow::Result<()> {
+    let modifiers = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let modifiers = Rc::new(RefCell::new(Vec::new()));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let modifiers = modifiers.clone();
+            move |event| {
+                let keys = match event {
+                    PlatformInput::MouseDown(e) => e.modifiers,
+                    PlatformInput::MouseMove(e) => e.modifiers,
+                    PlatformInput::MouseUp(e) => e.modifiers,
+                    _ => return DispatchEventResult::default(),
+                };
+                modifiers.borrow_mut().push((keys.shift, keys.control));
+                DispatchEventResult::default()
+            }
+        })));
+        let back = u32::from(XBUTTON1) << 16;
+        for (msg, flags) in [
+            (WM_LBUTTONDOWN, MK_LBUTTON.0 | MK_SHIFT.0),
+            (WM_MOUSEMOVE, MK_LBUTTON.0 | MK_SHIFT.0 | MK_CONTROL.0),
+            (WM_LBUTTONUP, MK_CONTROL.0),
+            (WM_XBUTTONDOWN, back | MK_XBUTTON1.0 | MK_SHIFT.0),
+            (WM_XBUTTONUP, back),
+        ] {
+            // SAFETY: The test owns this window. These mouse messages carry only scalar values.
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    msg,
+                    Some(WPARAM(flags as usize)),
+                    Some(LPARAM(0x00100010)),
+                );
+            }
+        }
+        modifiers.take()
+    })?;
+    assert_eq!(
+        modifiers,
+        [
+            (true, false),
+            (true, true),
+            (false, true),
+            (true, false),
+            (false, false)
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn caption_drag_starts_while_the_left_button_is_held() -> anyhow::Result<()> {
     use gpui::{
         AppContext, Context, Empty, InteractiveElement, IntoElement, Render,
