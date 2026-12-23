@@ -1004,8 +1004,11 @@ impl WindowsWindowInner {
 
         let this = self.clone();
 
-        if !activated && let Some(platform) = self.resources.platform.upgrade() {
-            platform.restore_cursor_visibility();
+        if !activated {
+            self.state.pending_surrogate.set(None);
+            if let Some(platform) = self.resources.platform.upgrade() {
+                platform.restore_cursor_visibility();
+            }
         }
 
         // When the window is activated (gains focus), reset the modifier tracking state.

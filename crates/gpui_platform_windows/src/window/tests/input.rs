@@ -586,7 +586,7 @@ fn page_scroll_uses_the_logical_window_height() -> anyhow::Result<()> {
 }
 
 #[test]
-fn character_messages_honor_the_repeat_count() -> anyhow::Result<()> {
+fn character_messages_respect_activation_and_repeat_counts() -> anyhow::Result<()> {
     let platform = Rc::new(WindowsPlatform::for_window_tests()?);
     let text = inspect_window_on(
         platform.clone(),
@@ -602,6 +602,17 @@ fn character_messages_honor_the_repeat_count() -> anyhow::Result<()> {
                     cx.clone(),
                     Box::new(Commit(send)),
                 )));
+            // The window loses activation between two UTF-16 units. The low
+            // surrogate must not complete a character from the previous activation.
+            for (message, value, flags) in [
+                (WM_CHAR, 0xd83d, 1),
+                (WM_ACTIVATE, WA_INACTIVE as usize, 0),
+                (WM_ACTIVATE, WA_ACTIVE as usize, 0),
+                (WM_CHAR, 0xde00, 1),
+            ] {
+                // SAFETY: These messages carry only integer values to our test window.
+                unsafe { SendMessageW(hwnd, message, Some(WPARAM(value)), Some(LPARAM(flags))) };
+            }
             for (ch, count) in [('a', 1), ('ж', 3), ('😀', 2), ('b', 0)] {
                 for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
                     // SAFETY: The test owns this window. WM_CHAR carries a UTF-16 unit and flags.
