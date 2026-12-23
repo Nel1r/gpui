@@ -423,7 +423,10 @@ impl WindowsWindowInner {
         {
             return Some(0);
         }
-        self.state.hovered.set(false);
+        // Crossing the frame can queue both client and non-client leave messages.
+        if !self.state.hovered.replace(false) {
+            return Some(0);
+        }
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
         if let Some(platform) = self.resources.platform.upgrade() {

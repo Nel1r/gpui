@@ -973,6 +973,44 @@ fn drags_with_an_empty_file_list_are_refused() -> anyhow::Result<()> {
 }
 
 #[test]
+fn crossing_the_title_bar_reports_one_exit() -> anyhow::Result<()> {
+    use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+
+    let exits = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let exits = Rc::new(RefCell::new(0));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let exits = exits.clone();
+            move |event| {
+                if let PlatformInput::MouseExited(_) = event {
+                    *exits.borrow_mut() += 1;
+                }
+                DispatchEventResult::default()
+            }
+        })));
+        // Move across both areas before dispatching either queued leave.
+        // SAFETY: Both moves and the leave messages target our own hidden HWND.
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(LPARAM(0x0010_0010)));
+            SendMessageW(
+                hwnd,
+                WM_NCMOUSEMOVE,
+                Some(WPARAM(HTCAPTION as usize)),
+                Some(LPARAM(0x0001_0010)),
+            );
+            for leave in [WM_MOUSELEAVE, WM_NCMOUSELEAVE] {
+                let mut msg = MSG::default();
+                assert!(PeekMessageW(&mut msg, Some(hwnd), leave, leave, PM_REMOVE).as_bool());
+                DispatchMessageW(&msg);
+            }
+        }
+        exits.take()
+    })?;
+    assert_eq!(exits, 1);
+    Ok(())
+}
+
+#[test]
 fn one_move_over_the_title_bar_is_enough_to_notice_the_exit() -> anyhow::Result<()> {
     use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 
