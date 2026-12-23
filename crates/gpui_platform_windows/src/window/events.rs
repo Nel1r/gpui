@@ -609,8 +609,12 @@ impl WindowsWindowInner {
         // Client presses take the capture too; keep it while another button is
         // down, or a drag would stop at the window's edge and miss its release,
         // and while a caption press still owns it.
-        if !button_held && !self.state.caption_button_press.get().is_held() {
-            // SAFETY: Release the client press's capture on the receiving UI thread.
+        if !button_held && !self.state.caption_button_press.get().is_held()
+            // A late release can arrive after another window took capture.
+            // SAFETY: GetCapture queries the calling thread's capture.
+            && unsafe { GetCapture() } == handle
+        {
+            // SAFETY: This window still owns the capture on the receiving UI thread.
             unsafe { ReleaseCapture().log_err() };
         }
 

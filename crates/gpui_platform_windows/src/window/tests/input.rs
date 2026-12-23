@@ -250,6 +250,50 @@ fn returning_to_the_same_position_delivers_one_mouse_move() -> anyhow::Result<()
 }
 
 #[test]
+fn a_late_release_does_not_end_another_windows_capture() -> anyhow::Result<()> {
+    use gpui::{AppContext, Empty, WindowOptions};
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let (transferred, retained, released) = inspect_window_on(
+        platform,
+        WindowBounds::Windowed,
+        None,
+        async move |cx, first, _| {
+            let second = cx
+                .open_window(
+                    WindowOptions {
+                        show: false,
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| Empty),
+                )
+                .await
+                .unwrap();
+            let other = second
+                .update(cx, |_, window, _| super::window_hwnd(window))
+                .unwrap();
+            let left = Some(WPARAM(MK_LBUTTON.0 as usize));
+            // SAFETY: Both windows belong to the test thread. These messages carry only scalars.
+            unsafe {
+                SendMessageW(first, WM_LBUTTONDOWN, left, None);
+                SendMessageW(other, WM_LBUTTONDOWN, left, None);
+                let transferred = GetCapture() == other;
+                SendMessageW(first, WM_LBUTTONUP, None, None);
+                let retained = GetCapture() == other;
+                SendMessageW(other, WM_LBUTTONUP, None, None);
+                (transferred, retained, GetCapture().is_invalid())
+            }
+        },
+    )?;
+    assert!(transferred, "the second window did not take capture");
+    assert!(
+        retained,
+        "the first window released the second window's capture"
+    );
+    assert!(released, "the second window kept capture after its release");
+    Ok(())
+}
+
+#[test]
 fn title_bar_tab_drag_holds_the_capture_until_release() -> anyhow::Result<()> {
     use gpui::{
         AppContext, Context, Empty, InteractiveElement, IntoElement, ParentElement, Render,
