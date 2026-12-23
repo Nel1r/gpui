@@ -1819,6 +1819,21 @@ impl WindowsDragDropHandler {
         Self(window, Cell::new(DROPEFFECT_NONE))
     }
 
+    fn enabled(&self) -> bool {
+        // SAFETY: This only queries the target HWND. A modal dialog disables its owner.
+        unsafe { IsWindowEnabled(self.0.hwnd).as_bool() }
+    }
+
+    fn current_effect(&self) -> DROPEFFECT {
+        // A dialog can open after DragEnter. Cancel the accepted drag exactly once
+        // so the window doesn't keep its paths or submit them behind the dialog.
+        if self.1.get() != DROPEFFECT_NONE && !self.enabled() {
+            self.1.set(DROPEFFECT_NONE);
+            self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Exited));
+        }
+        self.1.get()
+    }
+
     fn handle_drag_drop(&self, input: PlatformInput) {
         if let Some(mut func) = self.0.state.callbacks.input.take() {
             func(input);
@@ -1847,7 +1862,8 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
             };
             let cursor_position = POINT { x: pt.x, y: pt.y };
             self.1.set(DROPEFFECT_NONE);
-            if (*pdweffect & DROPEFFECT_COPY) != DROPEFFECT_NONE
+            if self.enabled()
+                && (*pdweffect & DROPEFFECT_COPY) != DROPEFFECT_NONE
                 && idata_obj.QueryGetData(&config as _) == S_OK
                 && let Some(mut idata) = idata_obj.GetData(&config as _).log_err()
                 && !idata.u.hGlobal.is_invalid()
@@ -1874,7 +1890,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                     self.handle_drag_drop(input);
                 }
             }
-            *pdweffect = self.1.get();
+            *pdweffect = self.current_effect();
             self.0
                 .resources
                 .drop_target_helper
@@ -1892,7 +1908,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     ) -> windows::core::Result<()> {
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
         unsafe {
-            *pdweffect = self.1.get();
+            *pdweffect = self.current_effect();
             self.0
                 .resources
                 .drop_target_helper
@@ -1941,7 +1957,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         let idata_obj = pdataobj.ok()?;
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
         unsafe {
-            *pdweffect = self.1.get();
+            *pdweffect = self.current_effect();
             self.0
                 .resources
                 .drop_target_helper

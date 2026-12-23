@@ -889,6 +889,7 @@ fn drag_over_window(
     format: CLIPBOARD_FORMAT,
     global: Owned<HGLOBAL>,
     drop: bool,
+    after_step: impl Fn(usize),
 ) -> windows::core::Result<(Vec<DROPEFFECT>, Vec<PlatformInput>)> {
     let events = Rc::new(RefCell::new(Vec::new()));
     let previous = inner.state.callbacks.input.replace(Some(Box::new({
@@ -926,9 +927,11 @@ fn drag_over_window(
         let mut effect = DROPEFFECT_COPY;
         target.DragEnter(&data, MK_LBUTTON, position, &mut effect)?;
         effects.push(effect);
+        after_step(effects.len());
         effect = DROPEFFECT_COPY;
         target.DragOver(MK_LBUTTON, position, &mut effect)?;
         effects.push(effect);
+        after_step(effects.len());
         if drop {
             effect = DROPEFFECT_COPY;
             target.Drop(&data, MK_LBUTTON, position, &mut effect)?;
@@ -965,7 +968,7 @@ fn drags_with_an_empty_file_list_are_refused() -> anyhow::Result<()> {
             GlobalUnlock(*global).ok();
             global
         };
-        Ok(drag_over_window(&inner, CF_HDROP, files, true)?)
+        Ok(drag_over_window(&inner, CF_HDROP, files, true, |_| {})?)
     })??;
     assert_eq!(effects, [DROPEFFECT_NONE; 3]);
     assert!(events.is_empty(), "{events:?}");
@@ -1005,7 +1008,7 @@ fn drags_without_files_are_refused() -> anyhow::Result<()> {
         let drag_text = |drop| {
             // SAFETY: The zeroed allocation holds an empty null-terminated UTF-16 string.
             let text = unsafe { Owned::new(GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 2)?) };
-            drag_over_window(&inner, CF_UNICODETEXT, text, drop)
+            drag_over_window(&inner, CF_UNICODETEXT, text, drop, |_| {})
         };
         (drag_text(true), drag_text(false))
     })?;
@@ -1019,6 +1022,55 @@ fn drags_without_files_are_refused() -> anyhow::Result<()> {
 }
 
 #[test]
+fn disabled_windows_refuse_file_drops() -> anyhow::Result<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+
+    let results = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let drag = |block_after| {
+            let path = PathBuf::from(r"C:\Temp\file.txt");
+            let files = drop_files_global(&FileDragPaths::new([(path, false)])).unwrap();
+            let set_enabled = move |enabled| {
+                // SAFETY: Only our own hidden test window is affected.
+                unsafe {
+                    let _ = EnableWindow(hwnd, enabled);
+                }
+            };
+            set_enabled(block_after != 0);
+            let result = drag_over_window(&inner, CF_HDROP, files, true, |step| {
+                if step == block_after {
+                    set_enabled(false);
+                }
+            });
+            set_enabled(true);
+            result
+        };
+
+        // Block before entry, after DragEnter, or just before Drop.
+        [0, 1, 2].map(drag)
+    })?;
+    for (accepted, result) in results.into_iter().enumerate() {
+        let (effects, events) = result?;
+        let mut expected = [DROPEFFECT_NONE; 3];
+        expected[..accepted].fill(DROPEFFECT_COPY);
+        assert_eq!(effects, expected, "{events:?}");
+        if accepted == 0 {
+            assert!(events.is_empty(), "{events:?}");
+        } else {
+            assert_eq!(events.len(), accepted + 1);
+            assert!(
+                matches!(
+                    events.last(),
+                    Some(PlatformInput::FileDrop(FileDropEvent::Exited))
+                ),
+                "{events:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn drags_with_files_are_accepted() -> anyhow::Result<()> {
     let path = PathBuf::from(r"C:\Temp\file.txt");
     let dragged = path.clone();
@@ -1026,7 +1078,7 @@ fn drags_with_files_are_accepted() -> anyhow::Result<()> {
         let inner = platform.window_for_test(hwnd).unwrap();
         let drag_file = |drop| {
             let files = drop_files_global(&FileDragPaths::new([(dragged.clone(), false)])).unwrap();
-            drag_over_window(&inner, CF_HDROP, files, drop)
+            drag_over_window(&inner, CF_HDROP, files, drop, |_| {})
         };
         (drag_file(true), drag_file(false))
     })?;
