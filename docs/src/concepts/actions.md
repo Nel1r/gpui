@@ -59,7 +59,7 @@ requirements; you can still bind it with `KeyBinding::new`.
 ## Handle actions {#handle-actions}
 
 ```rust
-{{#include ../../../crates/gpui/examples/input.rs:641:677}}
+{{#include ../../../crates/gpui/examples/input.rs:648:684}}
 ```
 
 Register a handler on an element with `.on_action(...)`. The type of the
@@ -79,7 +79,7 @@ as Quit.
 ## Bind keys {#bind-keys}
 
 ```rust
-{{#include ../../../crates/gpui/examples/input.rs:759:773}}
+{{#include ../../../crates/gpui/examples/input.rs:766:780}}
 ```
 
 Call `cx.bind_keys(...)` on `App` to add bindings. Each `KeyBinding::new(...)`

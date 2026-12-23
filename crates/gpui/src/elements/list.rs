@@ -510,9 +510,7 @@ impl ListState {
         if summary.has_unknown_height {
             return None;
         }
-        let padding = state.last_padding.unwrap_or_default();
-        let content_height = summary.height + padding.top + padding.bottom;
-        let scroll_max = (content_height - bounds.size.height).max(px(0.));
+        let scroll_max = state.scroll_extent(summary.height, bounds.size.height);
         if scroll_max <= px(0.) {
             return None;
         }
@@ -812,7 +810,9 @@ impl ListState {
             let item_height = item_size.map_or(px(0.), |size| size.height);
             let goal_top = (item_top + reveal_offset(item_height, height, &padding)).max(px(0.));
 
-            cursor.seek(&Height(goal_top), Bias::Left);
+            // A row that ends right at the goal is out of view. Anchoring to it would move
+            // the list when that row changes.
+            cursor.seek(&Height(goal_top), Bias::Right);
             let start_ix = cursor.start().count;
             let start_item_top = cursor.start().height;
 
@@ -1027,11 +1027,18 @@ fn replace_item_range(
 impl StateInner {
     fn max_scroll_offset(&self) -> Pixels {
         let bounds = self.last_layout_bounds.unwrap_or_default();
-        let padding = self.last_padding.unwrap_or_default();
         let height = self
             .scrollbar_drag_start_height
             .unwrap_or_else(|| self.items.summary().height);
-        (height + padding.top + padding.bottom - bounds.size.height).max(px(0.))
+        self.scroll_extent(height, bounds.size.height)
+    }
+
+    /// How far rows of `items_height` in total can scroll in a viewport. Rows that fit can add
+    /// up to a tiny fraction of a pixel more than the viewport, which is nothing to scroll.
+    fn scroll_extent(&self, items_height: Pixels, viewport_height: Pixels) -> Pixels {
+        let padding = self.last_padding.unwrap_or_default();
+        let extent = items_height + padding.top + padding.bottom - viewport_height;
+        if extent < px(0.01) { px(0.) } else { extent }
     }
 
     fn visible_range(
@@ -1080,8 +1087,7 @@ impl StateInner {
         }
 
         let padding = self.last_padding.unwrap_or_default();
-        let scroll_max =
-            (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
+        let scroll_max = self.scroll_extent(self.items.summary().height, height);
         // `scroll_to` or `splice` may have moved the list since it was painted.
         let current = self.viewport_scroll_top();
         let mut cursor = self.items.cursor::<ListItemSummary>(());
@@ -4208,6 +4214,32 @@ mod test {
     }
 
     #[gpui::test]
+    fn test_list_that_fits_is_not_scrollable_at_fractional_scale_factors(cx: &mut TestAppContext) {
+        struct FittingList(ListState);
+        impl Render for FittingList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |_, _, _| div().h(px(21.)).into_any())
+                    .with_sizing_behavior(ListSizingBehavior::Infer)
+                    .w_full()
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        for scale_factor in [1.25, 1.5, 1.75] {
+            cx.update(|window, _| window.set_scale_factor(scale_factor));
+            for count in 1..40 {
+                let state = ListState::new(count, crate::ListAlignment::Top, px(0.));
+                cx.draw(point(px(0.), px(0.)), size(px(100.), px(1000.)), |_, cx| {
+                    cx.new(|_| FittingList(state.clone())).into_any_element()
+                });
+                let message = format!("{count} rows at {scale_factor}x");
+                assert_eq!(state.is_scrolled_to_end(), None, "{message}");
+                assert_eq!(state.max_offset_for_scrollbar().y, px(0.), "{message}");
+            }
+        }
+    }
+
+    #[gpui::test]
     fn test_reset_without_height_clears_the_uniform_hint(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
 
@@ -6689,6 +6721,23 @@ mod test {
                 }
             }
         }
+    }
+
+    #[gpui::test]
+    fn test_revealed_item_stays_put_when_the_row_above_the_viewport_changes(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(20, crate::ListAlignment::Top, px(0.)).measure_all();
+        let draw = |cx: &mut VisualTestContext| draw_painted_list(&state, [0.; 2], |_| 20., cx);
+        draw(cx);
+        state.scroll_to_reveal_item(5);
+        assert_eq!(draw(cx).last(), Some(&(5, px(80.), px(100.))));
+
+        // Row 0 ends right above the viewport.
+        state.splice(0..1, 1);
+        assert_eq!(draw(cx).last(), Some(&(5, px(80.), px(100.))));
+        assert_eq!(state.logical_scroll_top(), list_offset(1, 0.));
     }
 
     #[gpui::test]
