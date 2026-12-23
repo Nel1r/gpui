@@ -560,6 +560,8 @@ fn page_scroll_uses_the_logical_window_height() -> anyhow::Result<()> {
             // SAFETY: Only the hidden test window receives the packed wheel delta.
             unsafe { SendMessageW(hwnd, message, Some(wheel), Some(LPARAM(0))) };
         }
+        let minimum = WPARAM((i16::MIN as u16 as usize) << 16);
+        inner.handle_msg(hwnd, WM_MOUSEHWHEEL, minimum, LPARAM(0));
         (events.take(), window.viewport_size().height)
     })?;
     assert!(height > px(0.));
@@ -571,6 +573,7 @@ fn page_scroll_uses_the_logical_window_height() -> anyhow::Result<()> {
         (ScrollDelta::Lines(shifted), true, false),
         (ScrollDelta::Lines(horizontal), true, true),
         (ScrollDelta::Lines(reverse), false, false),
+        (ScrollDelta::Lines(minimum), false, false),
     ] = events.as_slice()
     else {
         panic!("unexpected wheel events: {events:?}")
@@ -582,6 +585,7 @@ fn page_scroll_uses_the_logical_window_height() -> anyhow::Result<()> {
     assert_eq!(*shifted, point(2.5, 0.));
     assert_eq!(*horizontal, point(-5., 0.));
     assert_eq!(*reverse, point(2.5, 0.));
+    assert_eq!(*minimum, point(32768.0 / 120.0 * 5.0, 0.0));
     Ok(())
 }
 
