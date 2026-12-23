@@ -627,6 +627,48 @@ fn character_messages_honor_the_repeat_count() -> anyhow::Result<()> {
 }
 
 #[test]
+fn unichar_accepts_unicode_scalars_and_reports_support() -> anyhow::Result<()> {
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let (supported, text) = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let (send, mut commits) = mpsc::unbounded();
+            inner
+                .state
+                .input_handler
+                .set(Some(PlatformInputHandler::new(
+                    cx.clone(),
+                    Box::new(Commit(send)),
+                )));
+            // SAFETY: The live test window receives only integer character values and counts.
+            let send = |value, count| unsafe {
+                SendMessageW(hwnd, WM_UNICHAR, Some(WPARAM(value)), Some(LPARAM(count))).0
+            };
+            let supported = send(UNICODE_NOCHAR as usize, 0);
+            for (value, count) in [
+                ('Ж' as usize, 1),
+                ('😀' as usize, 2),
+                (0xd800, 1),
+                (0x110000, 1),
+                (9, 1),
+            ] {
+                assert_eq!(send(value, count), 0);
+            }
+            let mut text = String::new();
+            while let Ok(commit) = commits.try_recv() {
+                text.push_str(&commit);
+            }
+            (supported, text)
+        },
+    )?;
+    assert_eq!((supported, text.as_str()), (1, "Ж😀😀"));
+    Ok(())
+}
+
+#[test]
 fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
     let platform = Rc::new(WindowsPlatform::for_window_tests()?);
     let text = inspect_window_on(

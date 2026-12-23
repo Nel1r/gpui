@@ -176,6 +176,7 @@ impl WindowsWindowInner {
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
             WM_CHAR => self.handle_char_msg(wparam, lparam),
+            WM_UNICHAR => Some(self.handle_unichar_msg(wparam, lparam)),
             WM_SYSCHAR => self.handle_syschar_msg(handle, wparam),
             WM_SYSCOMMAND => should_suppress_syscommand(wparam, lparam).then_some(0),
             WM_PASTE => self.handle_paste_msg(),
@@ -515,7 +516,27 @@ impl WindowsWindowInner {
     }
 
     fn handle_char_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
-        let mut input = self.parse_char_message(wparam)?;
+        let input = self.parse_char_message(wparam)?;
+        self.commit_character(input, lparam);
+        Some(0)
+    }
+
+    fn handle_unichar_msg(&self, wparam: WPARAM, lparam: LPARAM) -> isize {
+        // Input tools probe support before sending a UTF-32 code point.
+        if wparam.0 == UNICODE_NOCHAR as usize {
+            return 1;
+        }
+        self.state.pending_surrogate.set(None);
+        if let Ok(value) = u32::try_from(wparam.0)
+            && let Some(ch) = char::from_u32(value)
+            && !ch.is_control()
+        {
+            self.commit_character(ch.to_string(), lparam);
+        }
+        0
+    }
+
+    fn commit_character(&self, mut input: String, lparam: LPARAM) {
         // Repeat the decoded character, keeping UTF-16 surrogate pairs together.
         let repeats = usize::from(lparam.loword());
         if repeats > 1 {
@@ -524,8 +545,6 @@ impl WindowsWindowInner {
         self.with_input_handler(|input_handler| {
             input_handler.replace_text_in_range(None, &input);
         });
-
-        Some(0)
     }
 
     fn handle_syschar_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
