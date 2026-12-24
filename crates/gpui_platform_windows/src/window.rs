@@ -178,8 +178,11 @@ struct WindowsWindowState {
     ime_cancelling: Cell<bool>,
     ime_focus: Cell<Option<FocusId>>,
     pending_surrogate: Cell<Option<u16>>,
+    client_button_keys: Cell<Option<u16>>,
+    blocked_file_drag: Cell<bool>,
     last_reported_modifiers: Cell<Option<Modifiers>>,
     last_reported_capslock: Cell<Option<Capslock>>,
+    mouse_exit_sent: Cell<bool>,
     hovered: Cell<bool>,
     mouse_tracking: Cell<Option<TRACKMOUSEEVENT_FLAGS>>,
     last_visibility: Cell<Option<WindowVisibility>>,
@@ -284,8 +287,11 @@ impl WindowsWindowState {
             ime_cancelling: Cell::new(false),
             ime_focus: Cell::new(None),
             pending_surrogate: Cell::new(pending_surrogate),
+            client_button_keys: Cell::new(None),
+            blocked_file_drag: Cell::new(false),
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
+            mouse_exit_sent: Cell::new(false),
             hovered: Cell::new(hovered),
             mouse_tracking: Cell::new(None),
             last_visibility: Cell::new(None),
@@ -1894,6 +1900,23 @@ impl WindowsDragDropHandler {
             self.0.state.callbacks.input.set(Some(func));
         }
     }
+
+    fn enabled(&self) -> bool {
+        // SAFETY: Only query the registered window, which a dialog can disable.
+        unsafe { IsWindowEnabled(self.0.hwnd).as_bool() }
+    }
+}
+
+impl WindowsDragDropHandler_Impl {
+    fn drag_is_blocked(&self) -> windows::core::Result<bool> {
+        // A dialog can open after DragEnter. Cancel once, even if the owner
+        // is enabled again before Drop arrives.
+        if !self.0.state.blocked_file_drag.get() && !self.enabled() {
+            self.DragLeave()?;
+            self.0.state.blocked_file_drag.set(true);
+        }
+        Ok(self.0.state.blocked_file_drag.get())
+    }
 }
 
 #[allow(non_snake_case)]
@@ -1905,6 +1928,12 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
+        self.0.state.blocked_file_drag.set(!self.enabled());
+        if self.0.state.blocked_file_drag.get() {
+            // SAFETY: OLE supplies a writable effect for this call.
+            unsafe { *pdweffect = DROPEFFECT_NONE };
+            return Ok(());
+        }
         unsafe {
             let idata_obj = pdataobj.ok()?;
             let config = FORMATETC {
@@ -1959,6 +1988,11 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
+        if self.drag_is_blocked()? {
+            // SAFETY: OLE supplies a writable effect for this call.
+            unsafe { *pdweffect = DROPEFFECT_NONE };
+            return Ok(());
+        }
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
         unsafe {
             *pdweffect = self.1.get();
@@ -1988,6 +2022,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
+        if self.0.state.blocked_file_drag.get() {
+            return Ok(());
+        }
         unsafe {
             self.0.resources.drop_target_helper.DragLeave().log_err();
         }
@@ -2007,6 +2044,11 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
+        if self.drag_is_blocked()? {
+            // SAFETY: OLE supplies a writable effect for this call.
+            unsafe { *pdweffect = DROPEFFECT_NONE };
+            return Ok(());
+        }
         let idata_obj = pdataobj.ok()?;
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
         unsafe {
@@ -2039,7 +2081,20 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
 
 /// Runs the OS drag loop for `global`, the `CF_HDROP` data built by [`drop_files_global`].
 fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<DROPEFFECT> {
-    // SAFETY: `hwnd` is the source window's handle. `format` and `medium` describe `global`,
+    let data_object = file_drag_data(global)?;
+    // SAFETY: The source HWND and data object remain live throughout the OS drag loop.
+    unsafe {
+        Ok(SHDoDragDrop(
+            Some(hwnd),
+            &data_object,
+            None::<&IDropSource>,
+            DROPEFFECT_COPY,
+        )?)
+    }
+}
+
+fn file_drag_data(global: Owned<HGLOBAL>) -> Result<IDataObject> {
+    // SAFETY: The format and medium describe the supplied global allocation,
     // a valid moveable global holding `CF_HDROP` data, and both outlive the `SetData` call.
     // With `fRelease` set, a successful `SetData` takes ownership of `global`, so it is
     // forgotten rather than freed; on failure `?` returns and `global` frees it. The data
@@ -2062,12 +2117,7 @@ fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<DROPEFFECT> {
         // `SetData` took ownership of the handle and frees it when the data object is released.
         // Dropping `global` would free it while drop targets can still read it.
         std::mem::forget(global);
-        Ok(SHDoDragDrop(
-            Some(hwnd),
-            &data_object,
-            None::<&IDropSource>,
-            DROPEFFECT_COPY,
-        )?)
+        Ok(data_object)
     }
 }
 
@@ -2115,10 +2165,34 @@ impl CaptionButtonPress {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ClickTime {
+    queued_ms: u32,
+    dispatched: Instant,
+}
+
+impl ClickTime {
+    fn now() -> Self {
+        Self {
+            // SAFETY: Query only the last message retrieved by this thread.
+            queued_ms: unsafe { GetMessageTime() } as u32,
+            dispatched: Instant::now(),
+        }
+    }
+
+    fn elapsed(self) -> Duration {
+        // A busy UI thread can dispatch distant presses back to back. Conversely,
+        // sent messages can share an old queue timestamp, so keep both limits.
+        let now = Self::now();
+        let gap = now.queued_ms.wrapping_sub(self.queued_ms);
+        Duration::from_millis(u64::from(gap)).max(now.dispatched.duration_since(self.dispatched))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ClickState {
     button: Cell<MouseButton>,
-    last_click: Cell<Instant>,
+    last_click: Cell<ClickTime>,
     last_position: Cell<Point<DevicePixels>>,
     double_click_spatial_tolerance_width: Cell<i32>,
     double_click_spatial_tolerance_height: Cell<i32>,
@@ -2134,7 +2208,7 @@ impl ClickState {
 
         ClickState {
             button: Cell::new(MouseButton::Left),
-            last_click: Cell::new(Instant::now()),
+            last_click: Cell::new(ClickTime::now()),
             last_position: Cell::new(Point::default()),
             double_click_spatial_tolerance_width: Cell::new(double_click_spatial_tolerance_width),
             double_click_spatial_tolerance_height: Cell::new(double_click_spatial_tolerance_height),
@@ -2161,7 +2235,7 @@ impl ClickState {
         } else {
             count.set(1);
         }
-        self.last_click.set(Instant::now());
+        self.last_click.set(ClickTime::now());
         self.last_position.set(new_position);
         self.button.set(button);
 
@@ -2502,13 +2576,17 @@ fn get_module_handle() -> HMODULE {
     }
 }
 
-fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
+fn file_drop_target(window: &Rc<WindowsWindowInner>) -> (HWND, IDropTarget) {
     let window_handle = window.hwnd;
     let handler = WindowsDragDropHandler::new(window.clone());
     // The lifetime of `IDropTarget` is handled by Windows, it won't release until
     // we call `RevokeDragDrop`.
-    // So, it's safe to drop it here.
-    let drag_drop_handler: IDropTarget = handler.into();
+    (window_handle, handler.into())
+}
+
+fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
+    let (window_handle, drag_drop_handler) = file_drop_target(window);
+    // SAFETY: The target belongs to this HWND. Windows holds a reference until RevokeDragDrop.
     unsafe {
         RegisterDragDrop(window_handle, &drag_drop_handler)
             .context("unable to register drag-drop event")?;
@@ -7084,9 +7162,10 @@ pub(crate) mod tests {
             state.update(MouseButton::Left, point(DevicePixels(0), DevicePixels(0))),
             2
         );
-        state
-            .last_click
-            .update(|it| it - Duration::from_millis(700));
+        state.last_click.update(|mut click| {
+            click.dispatched -= Duration::from_millis(700);
+            click
+        });
         assert_eq!(
             state.update(MouseButton::Left, point(DevicePixels(0), DevicePixels(0))),
             1
